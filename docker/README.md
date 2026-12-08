@@ -8,7 +8,8 @@
 | `docker-compose.orbstack.yml` | 单容器编排：发布 `1933`、挂载 `~/.openviking`、复用外部网络 `openviking-shared` |
 | `docker/openviking-orbstack-entrypoint.sh` | 容器入口：启动 `openviking-server`（`OPENVIKING_WITH_BOT=1` 时带 `--with-bot`），并把 `0.0.0.0:1933` 转发到服务真实监听 |
 | `docker/openviking-orbstack-forward.py` | 上面那层 TCP 转发（纯标准库；源码构建的镜像里没有 socat） |
-| `docker/ov.conf.example` | 去密钥的 `ov.conf` 模板，真实配置放在宿主 `~/.openviking/ov.conf` |
+| `docker/ov.conf.example` | `ov.conf` 模板：结构即生产配置，密钥与地址全是 `${VAR}` 引用，不含任何真实值 |
+| `docker/env.example` | `.env` 模板：上表那些 `${VAR}` 的实际取值（密钥、对外地址、资源上限、镜像 tag） |
 | `docker/openviking-rerank-adapter.py` | OpenAI 兼容 rerank 适配器：把 OpenAI rerank 协议转成火山知识库 `/api/knowledge/service/rerank` |
 | `docker/backup.sh` | 数据备份脚本（热/冷备份、轮转保留），生产机装成 launchd 每日任务 |
 | `docker/backup.launchd.plist.example` | 上面那个脚本的 launchd 定义模板，装的时候替换 `__HOME__` |
@@ -19,15 +20,17 @@
 # 1. 外部网络（只需一次）
 docker network create openviking-shared
 
-# 2. 配置：从模板复制，替换所有 <...> 占位符，并收紧权限
+# 2. 配置：密钥只进 .env（已 gitignore），ov.conf 原样拷贝、不需要编辑
+cp docker/env.example .env && chmod 600 .env
+$EDITOR .env                      # ARK_API_KEY、OPENVIKING_ROOT_API_KEY
 mkdir -p ~/.openviking
 cp docker/ov.conf.example ~/.openviking/ov.conf
 chmod 600 ~/.openviking/ov.conf
-$EDITOR ~/.openviking/ov.conf
 
-# 3. 镜像：本机构建，tag 跟分支与提交走（compose 里的 image 要同步改）
+# 3. 镜像：本机构建，tag 跟分支与提交走，写进 .env 的 OV_IMAGE
 SHA=$(git rev-parse --short=9 HEAD)
 docker build --build-arg OPENVIKING_VERSION=<version> -t openviking:<branch>-$SHA -f Dockerfile .
+# 然后把 .env 里改成 OV_IMAGE=openviking:<branch>-$SHA
 
 # 4. 启动
 docker compose -f docker-compose.orbstack.yml up -d
@@ -44,13 +47,27 @@ docker compose -f docker-compose.orbstack.yml up -d
 | 16G 以上（开发机） | `4g`（默认） | `6.0`（默认） | 实测空载 440MB，留足 ingest 峰值余量 |
 | **8G（Mac mini M1）** | **`3g`** | **`4`** | 给 macOS 与 OrbStack VM 留空间；若批量导入被 OOM 杀掉，先降到 `embedding.max_concurrent` 再考虑提到 `3.5g` |
 
-写进生产机的 `.env`（与 compose 同目录，`docker compose` 自动读取）：
+生产机只需要 `.env`——密钥、对外地址、资源上限都在这里。`docker/ov.conf.example` 里的敏感项和地址
+全部写成 `${VAR}` 引用，由 compose 注入容器，所以**不再手工编辑 `ov.conf` 填 key**，仓库里那份文件
+永远不含密钥，进 git 和进备份都安全。
 
-```dotenv
-OV_MEM_LIMIT=3g
-OV_CPUS=4
-OV_WITH_BOT=0
+```bash
+cp docker/env.example .env      # 已在 .gitignore，绝不提交
 ```
+
+必填两项：
+
+| 变量 | 说明 |
+| --- | --- |
+| `ARK_API_KEY` | 火山 Agent Plan key，`vlm` / `embedding` / `query_planner` / `rules.compiler` 共用 |
+| `OPENVIKING_ROOT_API_KEY` | 生成方式 `openssl rand -hex 32`；只用于 `/api/v1/admin/*`，不能读写租户数据 |
+
+其余按机型与网络改：`OV_MEM_LIMIT` / `OV_CPUS` / `OV_WITH_BOT`（见上表）、`OPENVIKING_PUBLIC_BASE_URL`、
+`OPENVIKING_CORS_ORIGIN`（填生产机实际 IP 或域名，CORS 已从 `*` 收窄）、`OV_IMAGE`（镜像 tag）。
+
+> 变量缺失时服务**启动即失败**，日志里是 `UnsetEnvironmentReferenceError`，逐个列出变量名和它在
+> `ov.conf` 里的位置——不会把 `${...}` 当真实 key 跑起来。注意 shell 里已有的同名变量优先级高于
+> `.env`，生产机上别留 `export ARK_API_KEY=...` 的历史残留。
 
 ### 步骤
 
@@ -68,15 +85,21 @@ docker save openviking:gif_android-<sha> | ssh <prod-host> docker load
 #    3b. 生产机本地构建（约 25 分钟）
 docker build --build-arg OPENVIKING_VERSION=<version> -t openviking:gif_android-<sha> -f Dockerfile .
 
-# 4. 配置：从模板复制后填真实 key（火山 key 单独下发，绝不进 git）
+# 4. 配置：只填 .env；ov.conf 原样拷过去，不需要编辑
+cp docker/env.example .env && chmod 600 .env
+$EDITOR .env                      # ARK_API_KEY、OPENVIKING_ROOT_API_KEY、OV_IMAGE、对外地址
 mkdir -p ~/.openviking
 cp docker/ov.conf.example ~/.openviking/ov.conf
-chmod 600 ~/.openviking/ov.conf
-$EDITOR ~/.openviking/ov.conf     # 保持 server.host/port = 127.0.0.1 / 1934
+chmod 600 ~/.openviking/ov.conf   # server.host/port 必须保持 127.0.0.1 / 1934，别改
 
 # 5. 启动
 docker compose -f docker-compose.orbstack.yml up -d
+docker compose -f docker-compose.orbstack.yml logs -f openviking
 ```
+
+> **rerank**：适配器需要 `~/.openviking/rerank-kb.json`（火山知识库 AK/SK：`{"ak":"...","sk":"..."}`）。
+> 没有这份凭据时适配器会反复重启，同时要把 `ov.conf` 里的 `rerank` 段删掉、`retrieval.apply_rerank_to_context`
+> 改成 `false`，否则检索会一直打一个不通的重排端点。
 
 ### 验收（缺一项都算没部署完）
 
@@ -87,6 +110,8 @@ for p in /health /ready /studio/ /metrics; do
 docker exec openviking ov doctor                        # 全 PASS
 # 未鉴权必须 401，用户 key 必须 200
 curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:1933/api/v1/fs/ls?uri=viking://resources'
+# 容器 env 是否真的注入了（.env 被 shell 覆盖时最容易踩）
+docker exec openviking sh -c 'test -n "$ARK_API_KEY" && test -n "$OPENVIKING_ROOT_API_KEY" && echo env-ok'
 ```
 
 ### 数据迁移（可选）
@@ -140,6 +165,8 @@ sh ~/.openviking-backups/backup.sh && tail -3 ~/.openviking-backups/backup.log
 - 冷备份（RocksDB/SQLite 要求一致时）：`COLD=1 ~/.openviking-backups/backup.sh`，
   会临时停容器、备份后拉起。
 - 恢复：`docker stop openviking` → 把归档解包回 `~` → `docker compose -f docker-compose.orbstack.yml up -d`。
+- **恢复后先重建 `.env`**：密钥刻意不进备份，归档里没有它。重填 `ARK_API_KEY` 与
+  `OPENVIKING_ROOT_API_KEY` 再启动，否则容器会因未解析的 `${VAR}` 直接退出。
 
 ## 指标（Prometheus）
 

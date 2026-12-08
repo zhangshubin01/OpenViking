@@ -6,13 +6,22 @@
 # - 复用外部网络 openviking-shared，同网络的 clawith 走 http://openviking:1933/mcp
 services:
   openviking:
-    image: openviking:gif_android-3e2f2da56
+    image: ${OV_IMAGE:-openviking:gif_android-3e2f2da56}
     container_name: openviking
     entrypoint: ["/usr/local/bin/openviking-orbstack-entrypoint"]
     working_dir: /app/.openviking
-    # 团队共享实例：VikingBot 自 2026-09-23 起无真实会话，空占约 377MB 内存，默认关闭。
+    # VikingBot：2026-11-25 曾因“自 2026-09-23 起无真实会话、空占约 377MB”默认关闭；
+    # 2026-12-08 起按需求默认开启（Studio 的 VikingBot 管理页需要它，内存约 +380MB）。
+    #
+    # ov.conf 里的密钥与地址是 ${VAR} 引用，由下面这些变量注入容器（来自仓库根的 .env）。
+    # 缺任何一个，服务启动即报 UnsetEnvironmentReferenceError 退出，不会拿占位符当真 key。
     environment:
-      OPENVIKING_WITH_BOT: "${OV_WITH_BOT:-0}"
+      OPENVIKING_WITH_BOT: "${OV_WITH_BOT:-1}"
+      ARK_API_KEY: "${ARK_API_KEY}"
+      OPENVIKING_ROOT_API_KEY: "${OPENVIKING_ROOT_API_KEY}"
+      OPENVIKING_PUBLIC_BASE_URL: "${OPENVIKING_PUBLIC_BASE_URL}"
+      OPENVIKING_CORS_ORIGIN: "${OPENVIKING_CORS_ORIGIN}"
+      OV_RERANK_API_KEY: "${OV_RERANK_API_KEY:-openviking-rerank}"
     # 单进程 all-in-one（api + queue_worker + scheduler），给个上限，避免单次 ingest 拖垮宿主。
     # 换机时用 .env 或环境变量覆盖：8G 内存的 Mac mini 用 OV_MEM_LIMIT=3g OV_CPUS=4。
     mem_limit: ${OV_MEM_LIMIT:-4g}
@@ -44,7 +53,7 @@ services:
   # 这里把 OpenAI rerank 协议转成知识库 /api/knowledge/service/rerank，
   # ov.conf 用 rerank.provider="openai" 指过来。凭据在 ~/.openviking/rerank-kb.json（600，不入库）。
   openviking-rerank-adapter:
-    image: openviking:gif_android-3e2f2da56
+    image: ${OV_IMAGE:-openviking:gif_android-3e2f2da56}
     container_name: openviking-rerank-adapter
     entrypoint: ["python3", "/usr/local/bin/openviking-rerank-adapter"]
     environment:
