@@ -11,6 +11,7 @@
 | `docker/ov.conf.example` | `ov.conf` 模板：结构即生产配置，密钥与地址全是 `${VAR}` 引用，不含任何真实值 |
 | `docker/env.example` | `.env` 模板：上表那些 `${VAR}` 的实际取值（密钥、对外地址、资源上限、镜像 tag） |
 | `docker/openviking-rerank-adapter.py` | OpenAI 兼容 rerank 适配器：把 OpenAI rerank 协议转成火山知识库 `/api/knowledge/service/rerank` |
+| `docker/bootstrap.sh` | 空库初始化：建 1 个管理员（幂等），用 seed 派生 key |
 | `docker/backup.sh` | 数据备份脚本（热/冷备份、轮转保留），生产机装成 launchd 每日任务 |
 | `docker/backup.launchd.plist.example` | 上面那个脚本的 launchd 定义模板，装的时候替换 `__HOME__` |
 
@@ -100,6 +101,23 @@ docker compose -f docker-compose.orbstack.yml logs -f openviking
 > **rerank**：适配器需要 `~/.openviking/rerank-kb.json`（火山知识库 AK/SK：`{"ak":"...","sk":"..."}`）。
 > 没有这份凭据时适配器会反复重启，同时要把 `ov.conf` 里的 `rerank` 段删掉、`retrieval.apply_rerank_to_context`
 > 改成 `false`，否则检索会一直打一个不通的重排端点。
+
+### 首次启动后建管理员
+
+新库只有账号骨架，没有用户。建 1 个 admin 就能登 Studio / 调 MCP：
+
+```bash
+sh docker/bootstrap.sh
+```
+
+只建 1 个管理员，其余账号、用户、组、ACL 按需再建（换账号：`OV_ACCOUNT=team sh docker/bootstrap.sh`）。
+
+- 幂等：账号不存在 → `POST /api/v1/admin/accounts`（连带首个 admin）；账号在、admin 不在 → 只补 admin；
+  两者都在 → 直接退出。
+- 等 `/ready` 就绪后才动手，避免刚 `up -d` 打到未初始化状态。
+- 建完打印一次 user key。之后只能靠 `OV_KEY_SEED` 离线重算：
+  `key = base64url(account) + "." + base64url(user) + "." + base64url(sha256(user + "\0" + seed))`。
+  seed 在首次创建时生成并追加进 `.env`，**等同凭据，别泄**。
 
 ### 验收（缺一项都算没部署完）
 

@@ -12,7 +12,8 @@
 #   COLD                  1 表示冷备份，默认 0
 set -eu
 
-# 备份里含 ov.conf（带 root key 与模型 key），新文件一律 600。
+# 备份含 ov.conf：切到 .env 模式的机器（模板版 ov.conf）备份里不含任何密钥；
+# 仍是明文档的机器会带上 key。新文件一律 600。
 umask 077
 
 SRC="${OPENVIKING_HOME:-$HOME/.openviking}"
