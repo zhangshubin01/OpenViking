@@ -150,6 +150,21 @@ def test_agfs_s3_normalize_encoding_chars_is_forwarded_to_ragfs_plugin_config():
     assert plugins["s3fs"]["config"]["normalize_encoding_chars"] == "?#"
 
 
+@pytest.mark.parametrize("encryption_enabled", [True, False])
+def test_encryption_switch_reaches_mount_without_backups(tmp_path, encryption_enabled):
+    config = AGFSConfig.model_validate({"backend": "local"})
+
+    plugins = _generate_plugin_config(
+        config,
+        tmp_path,
+        server_encryption_enabled=encryption_enabled,
+    )
+
+    primary = plugins["localfs"]["config"]
+    assert primary["server_encryption_enabled"] is encryption_enabled
+    assert primary["primary_encryption_enabled"] is encryption_enabled
+
+
 @pytest.mark.parametrize("cache_enabled", [None, True, False])
 def test_s3_cache_setting_reaches_primary_and_backup_plugins(tmp_path, cache_enabled):
     s3 = {
