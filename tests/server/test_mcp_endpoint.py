@@ -756,10 +756,10 @@ async def test_find_tool_inlines_visible_content_when_requested(service, monkeyp
             skills=[],
         )
 
-    async def fake_read_visible_many(uris, *, ctx, acl_checked=False):
+    async def fake_read_visible_many(uris, *, ctx, bypass_acl=False):
         assert list(uris) == ["viking://resources/visible.md"]
         assert ctx == DEFAULT_CTX
-        assert acl_checked is True
+        assert bypass_acl is True
         return {"viking://resources/visible.md": "full visible content"}
 
     monkeypatch.setattr(service.search, "find", fake_find)
@@ -1916,7 +1916,7 @@ async def test_download_mints_token_bound_to_identity_and_uri(monkeypatch, _clea
     finally:
         _mcp_ctx.reset(token_ctx)
 
-    stat.assert_awaited_once_with("viking://user/alice/specs/design.pdf", ctx=ctx, skip_count=True)
+    stat.assert_awaited_once_with("viking://user/alice/specs/design.pdf", ctx=ctx)
     assert "viking://user/alice/specs/design.pdf (design.pdf, 2.4 MB)" in result
     match = re.search(
         r"curl -fL -o \./design\.pdf 'https://ov\.example\.com/api/v1/content/download"
