@@ -36,6 +36,7 @@ struct LocalGrepSink<'a> {
 impl<'a> LocalGrepSink<'a> {
     fn new(
         file: String,
+        size: u64,
         before_context: usize,
         after_context: usize,
         limit: usize,
@@ -44,6 +45,7 @@ impl<'a> LocalGrepSink<'a> {
         Self {
             collector: GrepLineCollector::new(
                 file.clone(),
+                size,
                 before_context,
                 after_context,
                 limit,
@@ -360,6 +362,9 @@ impl LocalFileSystem {
     fn map_error(path: &str, error: std::io::Error) -> Error {
         if error.kind() == std::io::ErrorKind::NotFound {
             return Error::NotFound(path.to_string());
+        }
+        if error.kind() == std::io::ErrorKind::IsADirectory {
+            return Error::plugin(format!("is a directory: {}", path));
         }
         Error::plugin(format!("failed to read file: {}", error))
     }
@@ -734,15 +739,22 @@ impl LocalFileSystem {
         limit: usize,
         result: &mut GrepResult,
     ) {
+        let Ok(file) = fs::File::open(file_path) else {
+            return;
+        };
+        let Ok(metadata) = file.metadata() else {
+            return;
+        };
         let sink = LocalGrepSink::new(
             file_virtual,
+            metadata.len(),
             options.before_context,
             options.after_context,
             limit,
             result,
         );
         // File-level errors are not fatal here.
-        let _ = searcher.search_path(matcher, file_path, sink);
+        let _ = searcher.search_file(matcher, &file, sink);
     }
     fn local_to_query_relative_path(query_root: &Path, local: &Path) -> Option<String> {
         let rel = local.strip_prefix(query_root).ok()?;
@@ -1003,13 +1015,6 @@ impl FileSystem for LocalFileSystem {
 
     async fn read(&self, path: &str, offset: u64, size: u64) -> Result<Vec<u8>> {
         let local_path = self.resolve_path(path)?;
-
-        // Check if exists and is not a directory
-        let metadata = fs::metadata(&local_path).map_err(|_| Error::NotFound(path.to_string()))?;
-
-        if metadata.is_dir() {
-            return Err(Error::plugin(format!("is a directory: {}", path)));
-        }
 
         // Read file
         let data = fs::read(&local_path).map_err(|e| Self::map_error(path, e))?;
@@ -1766,7 +1771,8 @@ mod tests {
     #[tokio::test]
     async fn test_localfs_grep_node_limit_collects_trailing_context() {
         let (dir, fs) = localfs();
-        write_file(dir.path(), "a.txt", "hit\none\ntwo\nhit\nthree\n");
+        let content = "hit\none\ntwo\nhit\n中文\n";
+        write_file(dir.path(), "a.txt", content);
 
         let result = fs
             .grep(
@@ -1783,6 +1789,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.count, 1);
+        assert_eq!(result.matches[0].size, content.len() as u64);
         assert_eq!(
             result.matches[0]
                 .after_context
@@ -2029,6 +2036,7 @@ mod tests {
 
         assert_eq!(out.count, 2);
         assert_eq!(out.matches.len(), 2);
+        assert!(out.matches.iter().all(|matched| matched.size == 4));
     }
 
     #[test]
