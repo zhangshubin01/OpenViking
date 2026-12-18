@@ -7,45 +7,97 @@ The OVPack API imports, exports, backs up, and restores OpenViking data.
 Full dump transfers all registered accounts, including identities and groups,
 account settings, content, ACLs, frozen-file policy, MCP documents and live-context
 bindings. It excludes deployment configuration, API keys, watch control files and
-derived relations. Protect dumps that contain secrets from settings or MCP connections.
+derived relations. Existing target API keys and target-only identities survive;
+saved accounts' content scopes, settings and MCP documents are replaced. Dumps may
+contain secrets from settings and MCP connections; protect them like source storage.
 
-Full backup uses the same backup and download endpoints as account bundles, requires
-ROOT, and returns HTTP 202 with a task ID. Query the task for completion.
+Account identities are stored in `full-dump.json` (version 2). Ordinary data
+backups contain account content without the account registry.
 
-With `full=true`, omitted `wait` and `include_vectors` select asynchronous
-execution with vectors. Explicit `wait=true` or `include_vectors=false` is
-rejected with HTTP 400; `wait=false` and `include_vectors=true` are accepted.
+Full backup uses `/api/v1/admin/full-backup`, and full restore uses
+`/api/v1/admin/full-restore`, with inputs uploaded through
+`/api/v1/admin/full-restore/upload`. These endpoints require ROOT. Full dumps share
+the download endpoints with account bundles. Both full submissions return HTTP 202 with
+`{"status":"ok","result":{"task_id":"…","status":"accepted"}}`. Query the task
+explicitly; full submission never waits for execution.
+
+Full backup is always asynchronous and always includes vectors. Its request accepts
+only the optional `max_part_size`; other fields such as `wait` and `include_vectors`
+are rejected with HTTP 400.
 
 | Method | Path | Input or result |
 |---|---|---|
-| POST | `/api/v1/pack/backup` | JSON `{"full":true,"wait":false,"max_part_size":268435456}`; always includes vectors |
-| GET | `/api/v1/tasks/{task_id}` | Status; a successful backup returns `result.download_path` |
+| POST | `/api/v1/admin/full-backup` | JSON `{"max_part_size":268435456}`; asynchronous and always includes vectors |
+| GET | `/api/v1/tasks/{task_id}` | Status; a successful backup returns `result.download_path`, and a successful restore returns `result.restored=true` |
 | GET | `/api/v1/pack/download/{task_id}` | For account bundles and full dumps, `result.files`: ordered entries with `path`, `size`, `sha256`, `download_path`; single-file account backups retain their byte response |
 | GET | `/api/v1/pack/download/{task_id}/manifest` | The account `manifest.json` or full `full-dump.json` |
 | GET | `/api/v1/pack/download/{task_id}/parts/{part_index}` | One file after the manifest, numbered from 1 |
+| POST | `/api/v1/admin/full-restore/upload` | Multipart `file`; always uses shared storage; keep `result.temp_file_id` |
+| POST | `/api/v1/admin/full-restore` | JSON `{"wait":false,"manifest_temp_file_id":"shared_…","part_temp_file_ids":["shared_…",…]}` |
 
-Download each indexed file, verify its SHA-256, and preserve the relative paths.
-Artifacts are available to the submitter after completion and expire with the task.
+For full restore, upload `full-dump.json` as the manifest and order all other
+upload IDs by their relative paths in ascending ASCII order. Before queueing,
+the server checks the manifest kind and version, derives the paths, and checks
+the part count. All uploads must finish
+before submitting either account or full restore. Full restore rejects explicit
+`wait=true`, `on_conflict` and `vector_mode`; omit these fields or use `wait=false`.
 
-The default limits are 512 MiB per file (`temp_upload.shared_max_size_bytes`),
-32 GiB per dump (`pack.full_dump_max_bytes`), 10,000 files
-(`pack.full_dump_max_files`) and 32 MiB for `full-dump.json`
-(`pack.full_dump_manifest_max_bytes`). `max_part_size` is a target for inner
+Upload every full restore input through `/api/v1/admin/full-restore/upload`.
+This endpoint ignores the ordinary upload default and rejects `upload_mode=local`.
+Ordinary resource uploads cannot be used for full restore. In trusted mode, a
+Root API Key alone authorizes admin upload, full backup/restore, task status reads
+and all indexed archive downloads. Omit account, user and role headers when reading
+tasks or downloading full dumps: these key-only requests use ROOT with
+`trusted`/`trusted` identity. Requests with tenant headers retain their USER/ADMIN
+role and cannot read full-dump tasks or artifacts. ROOT reads first look up the
+current owner, then allow an unscoped lookup only for full-dump tasks (downloads
+only for full backups); artifacts are read under the task's recorded owner.
+The file task store's unscoped lookup depends on cached records, so use key-only
+submission as well for reliable reads after a restart. Restore uploads and
+submission must use the same owner. Key-only task listing uses ROOT; ROOT cannot
+cancel tasks.
+
+When using HTTP directly, download each indexed file and check its SHA-256. Keep
+the relative paths when storing or restoring `full-dump.json` and its referenced account data bundles. Backup
+files are available to the submitter after completion and expire with the task.
+Restore uploads must belong to the submitting ROOT identity. The server validates
+the complete inventory, file checksums and account data before changing data.
+
+By default, full dumps have no total-size or file-count limit. Administrators
+can set positive `pack.full_dump_max_bytes` and `pack.full_dump_max_files` limits;
+omitted or `null` values mean unlimited, with no fixed file-count ceiling.
+The default limits remain 512 MiB per file (`temp_upload.shared_max_size_bytes`)
+and 256 MiB for the compact JSON manifest `full-dump.json`
+(`pack.full_dump_manifest_max_bytes`). Raise the manifest limit if needed for
+deployments with many accounts or users.
+Storage and processing failures still fail the task. `max_part_size` is a target for inner
 OVPack parts. A file that exceeds the upload limit causes the backup task to
 fail before it publishes any files. Allow server disk space to stage the dump.
-Stop business, background, and external storage writers before submitting a full
-backup, and keep them stopped through queueing and execution.
+Full restore currently requires local VikingFS and an exclusive workspace
+process lock; shared or clustered filesystems are not supported for full restore.
+
+Before submitting a backup or starting a restore, stop business writes,
+background writers and external storage writes. Keep them stopped through
+queueing and execution; the server does not stop them. If a restore fails after
+writing begins, the result can contain `target_may_be_partial: true`. There is
+no cross-provider rollback or automatic replay after that point. Keep writers
+stopped until the original task terminates and retry with the same unchanged dump.
 
 ```bash
 ov backup --full --sudo --max-part-size 256MB
 ov task status <backup-task-id> --sudo
+# Retrieve the completed backup through the HTTP file endpoints above.
+ov restore ./full-dump.ovpack --full --sudo
+ov task status <restore-task-id> --sudo
 ```
 
-`--sudo` selects the configured `root_api_key`. This CLI command submits the
-backup asynchronously; query the task to check its outcome.
+`--sudo` selects the configured `root_api_key`. Full restore accepts a directory,
+its `full-dump.json`, or a stored ZIP/ZIP64 `.ovpack` containing that manifest and
+the account data bundles. The CLI validates the inventory and uploads entries individually.
+For a directory, use `ov restore ./backup-directory --full --sudo`.
 
-SDKs expose asynchronous backup task submission. See the Python, Go,
-and TypeScript SDK READMEs for method names.
+Use the HTTP API or CLI for full backup and restore. The language SDKs expose
+account-level backup and restore.
 
 ## Asynchronous operations
 
@@ -97,7 +149,7 @@ Packages all resources under the specified URI into a `.ovpack` file for backup 
 
 **Code Entry Points**:
 - `openviking/server/routers/pack.py:export_ovpack` - HTTP router
-- `openviking/service/pack_service.py` - Core service implementation
+- `openviking/service/pack/service.py` - Core service implementation
 - `crates/ov_cli/src/handlers.rs:handle_export` - CLI handler
 
 #### 2. Interface and Parameter Description
@@ -213,7 +265,7 @@ Imports a `.ovpack` file to a specified location for restoring or migrating data
 
 **Code Entry Points**:
 - `openviking/server/routers/pack.py:import_ovpack` - HTTP router
-- `openviking/service/pack_service.py` - Core service implementation
+- `openviking/service/pack/service.py` - Core service implementation
 - `crates/ov_cli/src/handlers.rs:handle_import` - CLI handler
 
 #### 2. Interface and Parameter Description
@@ -374,10 +426,10 @@ ov import ./exports/my-project.ovpack viking://resources/imported/ --vector-mode
 
 ### backup_ovpack
 
-Live Context mount handling is reserved for future `dump all data` / full
-orchestration. This API exposes no mount options: ordinary data backup does not
-read the mount index, and ordinary data restore preserves the target index.
-The internal capability is default-off; full orchestration remains unimplemented.
+Account-level data backup does not read the Live Context mount index, and ordinary
+restore preserves the target index. This API exposes no mount options. Full backup
+and restore handle Live Context bindings and their node content through the ROOT
+admin endpoints described at the start of this page.
 
 Public backup does not capture path ACL or expose ACL options.
 

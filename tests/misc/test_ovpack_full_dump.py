@@ -17,8 +17,8 @@ from openviking.config.vector import AccountVectorConfigResolver
 from openviking.server.account_stores.models import FrozenFileChange, _FrozenFilePolicy
 from openviking.server.identity import RequestContext, Role
 from openviking.server.store_assembly import build_api_key_manager
-from openviking.service.mcp_service import MCPService
-from openviking.service.pack_service import PackService
+from openviking.service.mcp.service import MCPService
+from openviking.service.pack.service import PackService
 from openviking.storage.acl import AclEntry, AclLevel, AclManager, AclMode, DirectAcl, EffectiveAcl
 from openviking.storage.live_context_mount_store import (
     LiveContextMountRecord,
@@ -224,6 +224,11 @@ async def test_full_dump_roundtrip(tmp_path, monkeypatch, dumps, phase):
     )
     saved = json.loads((tmp_path / "dump/full-dump.json").read_text())
     assert [record["account_id"] for record in saved["accounts"]] == ["acct", "default", "second"]
+    # Identities live in the manifest; each account directory holds only its data bundle.
+    assert {name.split("/")[2] for name in saved["files"]} == {"data"}
+    assert saved["accounts"][0]["account"]["groups"] == [
+        {"group_id": "team", "members": ["reader"]}
+    ]
     assert "root-secret" not in json.dumps(saved)
     assert (
         json.loads((tmp_path / "dump/accounts/acct/data/manifest.json").read_text())["total_parts"]
@@ -315,12 +320,23 @@ async def test_full_dump_roundtrip(tmp_path, monkeypatch, dumps, phase):
     assert await target.pack._mount_store.snapshot(context("second")) == []
     assert {ctx.account_id for ctx in fs.write_contexts} == {"acct", "default", "second"}
     assert fs.written_files.count("viking://resources/README.md") == previous_writes + 3
-    await target.restore(path, context(), maintenance=True)
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    manifest_upload = uploads / "upload-0.json"
+    manifest_upload.write_bytes((tmp_path / "dump/full-dump.json").read_bytes())
+    file_paths = {}
+    for index, name in enumerate(saved["files"], 1):
+        local_path = uploads / f"upload-{index}"
+        local_path.write_bytes((tmp_path / "dump" / name).read_bytes())
+        file_paths[name] = local_path
+    assert await target.restore(
+        str(manifest_upload), context(), maintenance=True, file_paths=file_paths
+    ) == str(manifest_upload)
     assert await target.pack._mount_store.snapshot(context()) == [mount]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["checksum", "bundle checksum", "vector", "acl"])
+@pytest.mark.parametrize("failure", ["checksum", "bundle checksum", "identity", "vector", "acl"])
 async def test_later_account_preflight_never_mutates_target(tmp_path, dumps, failure):
     source, manager = await dumps("source", FakeBackupVikingFS())
     target, target_manager = await dumps("target", target_fs())
@@ -338,6 +354,12 @@ async def test_later_account_preflight_never_mutates_target(tmp_path, dumps, fai
     error, match = InvalidArgumentError, failure
     if failure == "checksum":
         (root / relative).write_bytes((root / relative).read_bytes()[:-1])
+    elif failure == "identity":
+        manifest = root / "full-dump.json"
+        full = json.loads(manifest.read_text())
+        full["accounts"][1]["account"]["account_id"] = "other"
+        manifest.write_text(json.dumps(full))
+        match = "identity mismatch"
     elif failure in {"acl", "bundle checksum"}:
         bundle = json.loads((root / bundle_relative).read_text())
         if failure == "acl":
