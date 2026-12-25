@@ -1,5 +1,5 @@
 import { toolCallLabel } from './tool-operation.js';
-import { createTraceDebug } from './trace-debug.js';
+import { createTraceDebug, isTurnActivity } from './trace-debug.js';
 import { timelineScroll } from './timeline-scroll.js';
 import { lazyDetails, rememberOpen } from './disclosure.js';
 import { inputSections, inputSummary, messageMemoryExcerpts, readableText, routerInputView } from './router-input.js';
@@ -781,7 +781,7 @@ async function renderConversation(seq) {
               h('span', {}, t("{0} 采样", time(ctx.at)))),
           ] : [
             h('div', { class: 'conv-ctx-line' }, h('b', {}, t("上下文余量")), h('span', { class: 'muted' }, t("暂无余量数据"))),
-            h('div', { class: 'conv-ctx-meta' }, ctx ? t("{0} 没有上报上下文窗口，暂无余量数据。", runtimeLabel(ctx.runtime)) : t("当前会话还没有采样，暂无数据。")),
+            h('div', { class: 'conv-ctx-meta' }, ctx ? t("{0} 没有上报上下文窗口，暂无余量数据。", runtimeLabel(ctx.runtime)) : t("等待下一次上下文采样。")),
           ])),
       h('div', { class: 'conv-summary-div', 'aria-hidden': 'true' }),
       h('div', { class: 'conv-summary-meta' },
@@ -1040,6 +1040,7 @@ const DECISION = localized(() => ({
   reply: ['✓', t("直接回复"), 'ok'],
   task: ['↗', t("交给 Worker"), 'task'],
   silent: ['○', t("不回复"), 'silent'],
+  held: ['○', t("未唤醒"), 'silent'],
   reaction: ['☺', t("用表情回应"), 'reaction'],
   processing: ['◌', t("等待处理结果"), 'running'],
   queued: ['◌', t("排队中"), 'queued'],
@@ -1055,6 +1056,7 @@ const DECISION_TAG_LABELS = localized(() => ({
   pending: t("待处理"),
   queued: t("排队等待"),
   silent: t("已静默"),
+  held: t("仅作上下文"),
   reaction: t("已回应"),
   covered: t("已合并"),
   recorded: t("已记录"),
@@ -3401,7 +3403,7 @@ const ACTIVITY_POLL_MS = 2_000;
 const ACTIVITY_MAX_ROWS = 4_000;
 const ACTIVITY_FILTERS = localized(() => ([['all', t("全部")], ['turns', t("只看回合")], ['issues', t("只看异常")]]));
 const DELIVERY_MODE = localized(() => ({ 'message.send': t("发送"), 'message.reply': t("回复"), 'message.react': t("表情"), 'message.retract': t("撤回"), 'message.reaction.delete': t("移除表情") }));
-const EVENT_TITLE = localized(() => ({ 'task.created': t("新建 Worker"), 'task.reopened': t("给已有任务开启新一轮"), 'task.handed_back': t("Worker 退回消息"), 'task.ended': t("任务结束"), 'task.runtime_switched': t("任务切换 runtime") }));
+const EVENT_TITLE = localized(() => ({ 'agent.context_compacted': t("上下文已压缩"), 'task.created': t("新建 Worker"), 'task.reopened': t("给已有任务开启新一轮"), 'task.handed_back': t("Worker 退回消息"), 'task.ended': t("任务结束"), 'task.runtime_switched': t("任务切换 runtime") }));
 const LOOSE_TAG = localized(() => ({ message: [t("收到"), 'info'], task: [t("任务"), ''], timer: [t("定时"), ''], system: [t("系统"), ''], delivery: [t("投递"), ''], inbox: [t("收件"), ''], command: [t("命令"), ''], connector: [t("渠道"), ''] }));
 
 const shortTool = (name, input) => toolCallLabel(name, input) || t("工具");
@@ -3463,9 +3465,7 @@ function buildTrace(rows) {
       if (row.detail.input) open.steps.push({ type: 'input', key: `in${row.id}`, row, text: row.detail.input });
       continue;
     }
-    const turnRow = kind.startsWith('agent.') || (open && (kind.startsWith('delivery.') || kind === 'inbox.delivered'
-      || (kind.startsWith('task.') && row.inboundSeq != null)));
-    if (!turnRow || kind === 'agent.decision_missing' && !open) {
+    if (!isTurnActivity(row, open)) {
       items.push({ type: 'loose', key: `r${row.id}`, row, firstId: row.id, lastId: row.id });
       continue;
     }
@@ -3517,7 +3517,7 @@ function buildTrace(rows) {
         text: row.summary, state: kind.slice('delivery.'.length) });
       continue;
     }
-    open.steps.push({ type: 'event', key: `e${row.id}`, row });
+    open.steps.push({ type: 'event', key: `e${row.id}`, row, text: EVENT_TITLE[kind] ?? row.title });
   }
   // Messages a turn took up show inside it, not again on their own.
   return items.filter((item) => !(item.type === 'loose' && item.claimed));
@@ -3576,7 +3576,7 @@ function stepView(step, openKeys) {
   const row = step.row;
   return h('div', { class: 'trace-step event' }, at, traceDetails(step.key, openKeys,
     h('span', { class: 'trace-head' }, h('span', { class: `trace-tag ${/warn|error/.test(row.severity) ? 'warn' : ''}` },
-      EVENT_TITLE[row.kind] ?? row.title ?? row.kind), h('span', { class: 'trace-preview' }, oneLine(row.summary, 200))),
+      step.text ?? row.kind), h('span', { class: 'trace-preview' }, oneLine(row.summary, 200))),
     () => h('pre', {}, pretty(row))));
 }
 
@@ -3832,7 +3832,7 @@ async function renderActivityEvents(seq) {
     if (!query) return true;
     if (item.type === 'loose') {
       const row = item.row;
-      return [row.title, row.summary, row.sourceName, row.kind].join(' ').toLowerCase().includes(query);
+      return [EVENT_TITLE[row.kind], row.title, row.summary, row.sourceName, row.kind].join(' ').toLowerCase().includes(query);
     }
     return [chatLabel(item.chat), item.meta.runtime, item.meta.model, ...item.messages.map((row) => row.summary),
       ...item.steps.flatMap((step) => [step.name, step.text, step.input])].join(' ').toLowerCase().includes(query);

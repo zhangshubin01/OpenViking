@@ -191,6 +191,26 @@ async function withConsole(callback, { onHealth = HEALTHY, larkRunner = null, fe
   }
 }
 
+test('idle compaction invalidates the overview and conversation estimates until the next sample', async () => {
+  await withConsole(async ({ get, dataDir }) => {
+    const db = new DatabaseSync(path.join(dataDir, 'superagent.sqlite3'));
+    const add = db.prepare('INSERT INTO activities(kind,title,detail_json,occurred_at_ms) VALUES (?,?,?,?)');
+    const check = async (remaining) => {
+      for (const page of ['status', 'conversation']) {
+        const { body } = await get('/api/instances/alpha/' + page);
+        assert.equal(body.context?.remaining ?? null, remaining, page);
+      }
+    };
+    try {
+      await check(128000);
+      add.run('agent.context_compacted', '上下文已压缩', '{"runtime":"codex"}', NOW);
+      await check(null);
+      add.run('agent.turn_completed', '完成一轮', '{"runtime":"codex","inputTokens":1000,"contextWindow":8000}', NOW);
+      await check(7000);
+    } finally { db.close(); }
+  });
+});
+
 test('a read-only console serves history and disables actions even with an API key', async () => {
   await withConsole(async ({ get, post }) => {
     const headers = { authorization: 'Bearer snapshot-key' };
@@ -240,6 +260,29 @@ test('the overview reads usage alongside Router settings and prefers the live Ro
     response.writeHead(200, { 'content-type': 'application/json' });
     response.end(JSON.stringify(request.url === '/api/usage' ? agentInformation : { status: 'ready', router: liveRouter }));
   } });
+});
+
+test('conversation shows held group messages as context only', async () => {
+  await withConsole(async ({ get, dataDir }) => {
+    const db = new DatabaseSync(path.join(dataDir, 'superagent.sqlite3'));
+    db.exec(`
+      ALTER TABLE connector_events ADD COLUMN listen TEXT;
+      INSERT INTO connector_events (seq, content, source, listen)
+        VALUES (12, 'group update', 'lark', 'held'), (13, 'new message', 'lark', 'judge');
+      INSERT INTO activities (kind, title, inbound_seq, occurred_at_ms)
+        VALUES ('message.received', 'Received', 12, 1), ('message.received', 'Received', 13, 2);
+      UPDATE connector_events SET listen = 'held' WHERE seq = 8;
+    `);
+    db.close();
+
+    const { body } = await get('/api/instances/alpha/conversation');
+    const bySeq = new Map(body.rounds.map((round) => [round.seq, round.decision]));
+    assert.equal(bySeq.get(12), 'held');
+    assert.equal(bySeq.get(13), 'processing');
+    assert.equal(bySeq.get(5), 'silent');
+    assert.equal(bySeq.get(8), 'covered');
+    assert.equal(bySeq.get(10), 'queued');
+  });
 });
 
 test('console reads an instance\'s status, conversation, tasks, settings, channels and timers from its database', async () => {
